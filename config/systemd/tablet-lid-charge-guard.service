@@ -1,0 +1,13 @@
+[Unit]
+Description=OnePlus Pad 2 Pro Power, Display, Lid & Charge Guard (Rust)
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/tablet-power-guard
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=graphical-session.target

@@ -1,0 +1,8 @@
+{
+  "uuid": "lock-stay-lit@local",
+  "name": "Lock Stay Lit Helper",
+  "description": "Companion D-Bus helper for tablet-power-guard for zero-flicker stay-lit locking and clean lock-screen wake.",
+  "shell-version": ["50"],
+  "session-modes": ["user", "unlock-dialog"],
+  "version": 2
+}
