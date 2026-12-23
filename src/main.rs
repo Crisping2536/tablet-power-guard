@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
 use tokio::io::unix::AsyncFd;
+use tokio::process::Command;
 use tokio::sync::mpsc;
 use tokio::time::{sleep, sleep_until, Instant as TokioInstant};
 use zbus::{Connection, proxy};
@@ -16,8 +17,26 @@ const SHORT_PRESS_MAX: Duration = Duration::from_millis(1500);
 const LID_DEBOUNCE: Duration = Duration::from_millis(200);
 const PWRKEY_GUARD: Duration = Duration::from_secs(3);
 const LOCK_IDLE_MS: u64 = 15_000;
+const KDE_IDLE_POLL: Duration = Duration::from_secs(1);
 const BATTERY_S2IDLE_DELAY: Duration = Duration::from_secs(180);
 const CLOSED_LID_RECHECK: Duration = Duration::from_millis(500);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Backend {
+    Gnome,
+    Kde,
+}
+
+impl Backend {
+    fn detect() -> Self {
+        let desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
+        if desktop.to_uppercase().contains("KDE") {
+            Backend::Kde
+        } else {
+            Backend::Gnome
+        }
+    }
+}
 
 #[proxy(
     interface = "org.gnome.Mutter.DisplayConfig",
@@ -37,13 +56,32 @@ trait DisplayConfig {
     default_service = "org.gnome.ScreenSaver",
     default_path = "/org/gnome/ScreenSaver"
 )]
-trait ScreenSaver {
+trait GnomeScreenSaver {
     fn get_active(&self) -> zbus::Result<bool>;
     fn lock(&self) -> zbus::Result<()>;
 
     #[zbus(signal)]
     fn active_changed(&self, active: bool) -> zbus::Result<()>;
 }
+
+mod kde_ss_dbus {
+    use zbus::proxy;
+    #[proxy(
+        interface = "org.freedesktop.ScreenSaver",
+        default_service = "org.freedesktop.ScreenSaver",
+        default_path = "/ScreenSaver"
+    )]
+    pub trait KdeScreenSaver {
+        fn get_active(&self) -> zbus::Result<bool>;
+        fn lock(&self) -> zbus::Result<()>;
+        fn get_session_idle_time(&self) -> zbus::Result<u32>;
+        fn simulate_user_activity(&self) -> zbus::Result<()>;
+
+        #[zbus(signal)]
+        fn active_changed(&self, active: bool) -> zbus::Result<()>;
+    }
+}
+use kde_ss_dbus::KdeScreenSaverProxy;
 
 #[proxy(
     interface = "org.gnome.Mutter.IdleMonitor",
@@ -106,6 +144,32 @@ trait TabletPowerShell {
 
     #[zbus(signal)]
     fn locked_changed(&self, locked: bool) -> zbus::Result<()>;
+}
+
+async fn kde_dpms_set(on: bool) {
+    let arg = if on { "on" } else { "off" };
+    match Command::new("kscreen-doctor").args(["--dpms", arg]).output().await {
+        Ok(out) if out.status.success() => {}
+        Ok(out) => {
+            let err = String::from_utf8_lossy(&out.stderr);
+            eprintln!("[display/kde] kscreen-doctor --dpms {arg} exited {}: {}", out.status, err.trim());
+        }
+        Err(err) => {
+            eprintln!("[display/kde] kscreen-doctor --dpms {arg} failed: {err}");
+        }
+    }
+}
+
+async fn kde_dpms_is_off() -> Option<bool> {
+    let out = Command::new("kscreen-doctor").args(["--dpms", "show"]).output().await.ok()?;
+    let txt = String::from_utf8_lossy(&out.stdout).to_lowercase();
+    if txt.contains(": off") {
+        Some(true)
+    } else if txt.contains(": on") {
+        Some(false)
+    } else {
+        None
+    }
 }
 
 fn find_pwrkey_device() -> PathBuf {
@@ -174,7 +238,6 @@ async fn read_pwrkey_loop(
     mut async_fd: AsyncFd<File>,
     tx: &mpsc::UnboundedSender<PwrKeyEvent>,
 ) -> io::Result<()> {
-    // Linux 64-bit struct input_event is 24 bytes: i64 tv_sec, i64 tv_usec, u16 type, u16 code, i32 value
     let mut buf = [0u8; 24 * 16];
     let mut pressed_at: Option<Instant> = None;
 
@@ -221,10 +284,7 @@ async fn pause_all_mpris(session: &Connection) {
     for name in names {
         let s = name.as_str();
         if s.starts_with("org.mpris.MediaPlayer2.") {
-            if let Ok(player) = MprisPlayerProxy::builder(session)
-                .destination(s.to_owned())
-                .and_then(|b| Ok(b))
-            {
+            if let Ok(player) = MprisPlayerProxy::builder(session).destination(s.to_owned()) {
                 if let Ok(p) = player.build().await {
                     if let Err(err) = p.pause().await {
                         eprintln!("[mpris] pause {s} failed: {err}");
@@ -238,9 +298,11 @@ async fn pause_all_mpris(session: &Connection) {
 }
 
 struct GuardState<'a> {
+    backend: Backend,
     session: &'a Connection,
     display: DisplayConfigProxy<'a>,
-    screensaver: ScreenSaverProxy<'a>,
+    gnome_ss: GnomeScreenSaverProxy<'a>,
+    kde_ss: KdeScreenSaverProxy<'a>,
     shell_helper: TabletPowerShellProxy<'a>,
     idle: IdleMonitorProxy<'a>,
     login: LoginManagerProxy<'a>,
@@ -257,8 +319,14 @@ struct GuardState<'a> {
     battery_s2idle_deadline: Option<TokioInstant>,
     closed_lid_recheck_deadline: Option<TokioInstant>,
 
+    // GNOME idle watch IDs
     idle_watch_id: Option<u32>,
     active_watch_id: Option<u32>,
+
+    // KDE lock-screen idle polling state
+    kde_idle_poll_deadline: Option<TokioInstant>,
+    kde_lock_blank_deadline: Option<TokioInstant>,
+    kde_last_idle_ms: u32,
 }
 
 impl<'a> GuardState<'a> {
@@ -268,19 +336,57 @@ impl<'a> GuardState<'a> {
             .unwrap_or(false)
     }
 
-    async fn query_locked(&self) -> bool {
-        if let Ok(locked) = self.shell_helper.is_locked().await {
-            return locked;
+    async fn query_screen_off(&self) -> bool {
+        match self.backend {
+            Backend::Gnome => self
+                .display
+                .power_save_mode()
+                .await
+                .map(|m| m != 0)
+                .unwrap_or(self.screen_off),
+            Backend::Kde => kde_dpms_is_off().await.unwrap_or(self.screen_off),
         }
-        self.screensaver.get_active().await.unwrap_or(self.locked)
+    }
+
+    async fn query_locked(&self) -> bool {
+        match self.backend {
+            Backend::Gnome => {
+                if let Ok(locked) = self.shell_helper.is_locked().await {
+                    return locked;
+                }
+                self.gnome_ss.get_active().await.unwrap_or(self.locked)
+            }
+            Backend::Kde => self.kde_ss.get_active().await.unwrap_or(self.locked),
+        }
+    }
+
+    async fn lock_screen(&self) {
+        match self.backend {
+            Backend::Gnome => {
+                let _ = self.gnome_ss.lock().await;
+            }
+            Backend::Kde => {
+                if let Err(err) = self.kde_ss.lock().await {
+                    eprintln!("[screensaver/kde] Lock() failed: {err}");
+                }
+            }
+        }
     }
 
     async fn disarm_lock_idle_watch(&mut self) {
-        if let Some(id) = self.idle_watch_id.take() {
-            let _ = self.idle.remove_watch(id).await;
-        }
-        if let Some(id) = self.active_watch_id.take() {
-            let _ = self.idle.remove_watch(id).await;
+        match self.backend {
+            Backend::Gnome => {
+                if let Some(id) = self.idle_watch_id.take() {
+                    let _ = self.idle.remove_watch(id).await;
+                }
+                if let Some(id) = self.active_watch_id.take() {
+                    let _ = self.idle.remove_watch(id).await;
+                }
+            }
+            Backend::Kde => {
+                self.kde_idle_poll_deadline = None;
+                self.kde_lock_blank_deadline = None;
+            }
         }
     }
 
@@ -289,20 +395,52 @@ impl<'a> GuardState<'a> {
         if self.screen_off || !self.locked {
             return;
         }
-        let target_ms = if use_current_offset {
-            let t0 = self.idle.get_idletime().await.unwrap_or(0);
-            t0.saturating_add(LOCK_IDLE_MS)
-        } else {
-            LOCK_IDLE_MS
-        };
-        match self.idle.add_idle_watch(target_ms).await {
-            Ok(id) => self.idle_watch_id = Some(id),
-            Err(err) => eprintln!("[idle] add_idle_watch({target_ms}) failed: {err}"),
+        match self.backend {
+            Backend::Gnome => {
+                let target_ms = if use_current_offset {
+                    let t0 = self.idle.get_idletime().await.unwrap_or(0);
+                    t0.saturating_add(LOCK_IDLE_MS)
+                } else {
+                    LOCK_IDLE_MS
+                };
+                match self.idle.add_idle_watch(target_ms).await {
+                    Ok(id) => self.idle_watch_id = Some(id),
+                    Err(err) => eprintln!("[idle] add_idle_watch({target_ms}) failed: {err}"),
+                }
+                match self.idle.add_user_active_watch().await {
+                    Ok(id) => self.active_watch_id = Some(id),
+                    Err(err) => eprintln!("[idle] add_user_active_watch failed: {err}"),
+                }
+            }
+            Backend::Kde => {
+                self.kde_last_idle_ms = self.kde_ss.get_session_idle_time().await.unwrap_or(0);
+                let now = TokioInstant::now();
+                self.kde_lock_blank_deadline = Some(now + Duration::from_millis(LOCK_IDLE_MS));
+                self.kde_idle_poll_deadline = Some(now + KDE_IDLE_POLL);
+            }
         }
-        match self.idle.add_user_active_watch().await {
-            Ok(id) => self.active_watch_id = Some(id),
-            Err(err) => eprintln!("[idle] add_user_active_watch failed: {err}"),
+    }
+
+    async fn handle_kde_idle_poll(&mut self) {
+        if self.backend != Backend::Kde || self.screen_off || !self.locked {
+            self.disarm_lock_idle_watch().await;
+            return;
         }
+        let now = TokioInstant::now();
+        if let Ok(cur_ms) = self.kde_ss.get_session_idle_time().await {
+            if cur_ms < self.kde_last_idle_ms {
+                // User interacted on lock screen -> extend 15s from now
+                self.kde_lock_blank_deadline = Some(now + Duration::from_millis(LOCK_IDLE_MS));
+            }
+            self.kde_last_idle_ms = cur_ms;
+        }
+        if let Some(deadline) = self.kde_lock_blank_deadline {
+            if now >= deadline {
+                self.blank_screen("lock-idle-15s").await;
+                return;
+            }
+        }
+        self.kde_idle_poll_deadline = Some(now + KDE_IDLE_POLL);
     }
 
     fn sync_battery_s2idle_timer(&mut self) {
@@ -320,11 +458,18 @@ impl<'a> GuardState<'a> {
         eprintln!("[display] blanking screen ({reason})");
         self.disarm_lock_idle_watch().await;
         pause_all_mpris(self.session).await;
-        if let Err(err) = self.display.set_power_save_mode(3).await {
-            eprintln!("[display] set_power_save_mode(3) failed: {err}");
-        }
-        if self.locked {
-            let _ = self.shell_helper.mark_screen_saver_active().await;
+        match self.backend {
+            Backend::Gnome => {
+                if let Err(err) = self.display.set_power_save_mode(3).await {
+                    eprintln!("[display] set_power_save_mode(3) failed: {err}");
+                }
+                if self.locked {
+                    let _ = self.shell_helper.mark_screen_saver_active().await;
+                }
+            }
+            Backend::Kde => {
+                kde_dpms_set(false).await;
+            }
         }
         self.screen_off = true;
         self.sync_battery_s2idle_timer();
@@ -337,11 +482,19 @@ impl<'a> GuardState<'a> {
         if from_pwrkey {
             self.last_pwrkey_wake = Some(Instant::now());
         }
-        if let Err(err) = self.display.set_power_save_mode(0).await {
-            eprintln!("[display] set_power_save_mode(0) failed: {err}");
-        }
-        if let Err(err) = self.shell_helper.wake_lock_screen().await {
-            eprintln!("[shell] WakeLockScreen() unavailable: {err}");
+        match self.backend {
+            Backend::Gnome => {
+                if let Err(err) = self.display.set_power_save_mode(0).await {
+                    eprintln!("[display] set_power_save_mode(0) failed: {err}");
+                }
+                if let Err(err) = self.shell_helper.wake_lock_screen().await {
+                    eprintln!("[shell] WakeLockScreen() unavailable: {err}");
+                }
+            }
+            Backend::Kde => {
+                kde_dpms_set(true).await;
+                let _ = self.kde_ss.simulate_user_activity().await;
+            }
         }
         self.screen_off = false;
         self.locked = self.query_locked().await;
@@ -351,7 +504,6 @@ impl<'a> GuardState<'a> {
     }
 
     fn handle_pwrkey_pressed(&mut self) {
-        // Snapshot before Mutter/libinput reacts to KEY_POWER press
         self.pressed_snapshot = Some((self.screen_off, self.locked));
     }
 
@@ -364,17 +516,22 @@ impl<'a> GuardState<'a> {
         if was_off {
             self.wake_screen("pwrkey-wake", true).await;
         } else if !was_locked {
-            eprintln!("[pwrkey] unlocked -> locking screen (staying lit, zero-flicker)");
+            eprintln!("[pwrkey] unlocked -> locking screen (staying lit)");
             pause_all_mpris(self.session).await;
-            match self.shell_helper.lock_stay_lit().await {
-                Ok(true) => {}
-                Ok(false) => {
-                    eprintln!("[shell] LockStayLit() returned false, falling back to ScreenSaver.Lock()");
-                    let _ = self.screensaver.lock().await;
-                }
-                Err(err) => {
-                    eprintln!("[shell] LockStayLit() failed ({err}), falling back to ScreenSaver.Lock()");
-                    let _ = self.screensaver.lock().await;
+            match self.backend {
+                Backend::Gnome => match self.shell_helper.lock_stay_lit().await {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        eprintln!("[shell] LockStayLit() returned false, falling back to ScreenSaver.Lock()");
+                        let _ = self.gnome_ss.lock().await;
+                    }
+                    Err(err) => {
+                        eprintln!("[shell] LockStayLit() failed ({err}), falling back to ScreenSaver.Lock()");
+                        let _ = self.gnome_ss.lock().await;
+                    }
+                },
+                Backend::Kde => {
+                    self.lock_screen().await;
                 }
             }
             self.locked = true;
@@ -385,6 +542,9 @@ impl<'a> GuardState<'a> {
     }
 
     async fn handle_power_save_changed(&mut self, mode: i32) {
+        if self.backend != Backend::Gnome {
+            return;
+        }
         let new_off = mode != 0;
         if new_off == self.screen_off {
             return;
@@ -396,7 +556,6 @@ impl<'a> GuardState<'a> {
             pause_all_mpris(self.session).await;
             self.sync_battery_s2idle_timer();
         } else {
-            // Never force re-blank on external wake!
             self.battery_s2idle_deadline = None;
             self.locked = self.query_locked().await;
             if self.locked {
@@ -422,10 +581,12 @@ impl<'a> GuardState<'a> {
     }
 
     async fn handle_watch_fired(&mut self, id: u32) {
+        if self.backend != Backend::Gnome {
+            return;
+        }
         if self.active_watch_id == Some(id) {
             self.active_watch_id = None;
             if !self.screen_off && self.locked {
-                // User interacted on lock screen -> extend 15s from now
                 self.arm_lock_idle_watch(false).await;
             }
         } else if self.idle_watch_id == Some(id) {
@@ -442,7 +603,6 @@ impl<'a> GuardState<'a> {
         eprintln!("[power] OnBattery: {prev} -> {new_on_battery}");
         self.sync_battery_s2idle_timer();
 
-        // Transition: discharging -> charging
         if prev && !new_on_battery {
             if let Ok(lid) = self.login.lid_closed().await {
                 self.lid_closed = lid;
@@ -479,7 +639,7 @@ impl<'a> GuardState<'a> {
             return;
         }
         pause_all_mpris(self.session).await;
-        let _ = self.screensaver.lock().await;
+        self.lock_screen().await;
         self.locked = true;
         self.blank_screen("lid-close").await;
     }
@@ -494,28 +654,24 @@ impl<'a> GuardState<'a> {
             return;
         }
 
-        // Resumed from s2idle
         if let Ok(lid) = self.login.lid_closed().await {
             self.lid_closed = lid;
         }
         if let Ok(batt) = self.upower.on_battery().await {
             self.on_battery = batt;
         }
-        if let Ok(mode) = self.display.power_save_mode().await {
-            self.screen_off = mode != 0;
-        }
+        self.screen_off = self.query_screen_off().await;
         self.locked = self.query_locked().await;
 
         if self.lid_closed {
             if !self.pwrkey_recently_woke() {
                 pause_all_mpris(self.session).await;
-                let _ = self.screensaver.lock().await;
+                self.lock_screen().await;
                 self.locked = true;
                 self.blank_screen("resume-lid-closed").await;
                 self.closed_lid_recheck_deadline = Some(TokioInstant::now() + CLOSED_LID_RECHECK);
             }
         } else {
-            // Resumed with lid open (e.g. charger plugged in, power key, or lid opened)
             if self.screen_off {
                 self.wake_screen("resume-open", false).await;
             } else if self.locked {
@@ -531,10 +687,8 @@ impl<'a> GuardState<'a> {
             self.lid_closed = lid;
         }
         if self.lid_closed && !self.pwrkey_recently_woke() {
-            if let Ok(mode) = self.display.power_save_mode().await {
-                if mode == 0 {
-                    self.blank_screen("resume-lid-recheck").await;
-                }
+            if !self.query_screen_off().await {
+                self.blank_screen("resume-lid-recheck").await;
             }
         }
     }
@@ -544,9 +698,7 @@ impl<'a> GuardState<'a> {
         if let Ok(batt) = self.upower.on_battery().await {
             self.on_battery = batt;
         }
-        if let Ok(mode) = self.display.power_save_mode().await {
-            self.screen_off = mode != 0;
-        }
+        self.screen_off = self.query_screen_off().await;
         if self.screen_off && self.on_battery {
             eprintln!("[sleep] battery screen-off 3m reached -> Suspend(false)");
             pause_all_mpris(self.session).await;
@@ -566,32 +718,42 @@ async fn sleep_opt(deadline: Option<TokioInstant>) {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let backend = Backend::detect();
     let session = Connection::session().await?;
     let system = Connection::system().await?;
 
     let display = DisplayConfigProxy::new(&session).await?;
-    let screensaver = ScreenSaverProxy::new(&session).await?;
+    let gnome_ss = GnomeScreenSaverProxy::new(&session).await?;
+    let kde_ss = KdeScreenSaverProxy::new(&session).await?;
     let shell_helper = TabletPowerShellProxy::new(&session).await?;
     let idle = IdleMonitorProxy::new(&session).await?;
     let login = LoginManagerProxy::new(&system).await?;
     let upower = UPowerProxy::new(&system).await?;
 
-    let screen_off = display.power_save_mode().await.unwrap_or(0) != 0;
-    let locked = match shell_helper.is_locked().await {
-        Ok(v) => v,
-        Err(_) => screensaver.get_active().await.unwrap_or(false),
+    let screen_off = match backend {
+        Backend::Gnome => display.power_save_mode().await.unwrap_or(0) != 0,
+        Backend::Kde => kde_dpms_is_off().await.unwrap_or(false),
+    };
+    let locked = match backend {
+        Backend::Gnome => match shell_helper.is_locked().await {
+            Ok(v) => v,
+            Err(_) => gnome_ss.get_active().await.unwrap_or(false),
+        },
+        Backend::Kde => kde_ss.get_active().await.unwrap_or(false),
     };
     let lid_closed = login.lid_closed().await.unwrap_or(false);
     let on_battery = upower.on_battery().await.unwrap_or(false);
 
     eprintln!(
-        "[init] tablet-power-guard started (screen_off={screen_off}, locked={locked}, lid_closed={lid_closed}, on_battery={on_battery})"
+        "[init] tablet-power-guard v0.3.0 started (backend={backend:?}, screen_off={screen_off}, locked={locked}, lid_closed={lid_closed}, on_battery={on_battery})"
     );
 
     let mut state = GuardState {
+        backend,
         session: &session,
         display,
-        screensaver,
+        gnome_ss,
+        kde_ss,
         shell_helper,
         idle,
         login,
@@ -607,6 +769,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         closed_lid_recheck_deadline: None,
         idle_watch_id: None,
         active_watch_id: None,
+        kde_idle_poll_deadline: None,
+        kde_lock_blank_deadline: None,
+        kde_last_idle_ms: 0,
     };
 
     if !state.screen_off && state.locked {
@@ -615,7 +780,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     state.sync_battery_s2idle_timer();
 
     let mut power_save_stream = state.display.receive_power_save_mode_changed().await;
-    let mut ss_stream = state.screensaver.receive_active_changed().await?;
+    let mut gnome_ss_stream = state.gnome_ss.receive_active_changed().await?;
+    let mut kde_ss_stream = state.kde_ss.receive_active_changed().await?;
     let mut locked_stream = state.shell_helper.receive_locked_changed().await?;
     let mut idle_stream = state.idle.receive_watch_fired().await?;
     let mut lid_stream = state.login.receive_lid_closed_changed().await;
@@ -642,13 +808,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
             Some(sig) = locked_stream.next() => {
-                if let Ok(args) = sig.args() {
-                    state.handle_lock_state_changed("shell", args.locked).await;
+                if state.backend == Backend::Gnome {
+                    if let Ok(args) = sig.args() {
+                        state.handle_lock_state_changed("shell", args.locked).await;
+                    }
                 }
             }
-            Some(sig) = ss_stream.next() => {
-                if let Ok(args) = sig.args() {
-                    state.handle_lock_state_changed("screensaver", args.active).await;
+            Some(sig) = gnome_ss_stream.next() => {
+                if state.backend == Backend::Gnome {
+                    if let Ok(args) = sig.args() {
+                        state.handle_lock_state_changed("gnome-screensaver", args.active).await;
+                    }
+                }
+            }
+            Some(sig) = kde_ss_stream.next() => {
+                if state.backend == Backend::Kde {
+                    if let Ok(args) = sig.args() {
+                        state.handle_lock_state_changed("kde-screensaver", args.active).await;
+                    }
                 }
             }
             Some(sig) = idle_stream.next() => {
@@ -670,6 +847,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if let Ok(on_batt) = change.get().await {
                     state.handle_on_battery_changed(on_batt).await;
                 }
+            }
+            _ = sleep_opt(state.kde_idle_poll_deadline) => {
+                state.handle_kde_idle_poll().await;
             }
             _ = sleep_opt(state.lid_debounce_deadline) => {
                 state.handle_lid_debounce_fired().await;
