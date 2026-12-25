@@ -20,6 +20,8 @@ const LOCK_IDLE_MS: u64 = 15_000;
 const KDE_IDLE_POLL: Duration = Duration::from_secs(1);
 const BATTERY_S2IDLE_DELAY: Duration = Duration::from_secs(180);
 const CLOSED_LID_RECHECK: Duration = Duration::from_millis(500);
+const TOUCHPAD_RESET_DELAY: Duration = Duration::from_millis(500);
+const TOUCHPAD_RESET_OFF_MS: Duration = Duration::from_millis(500);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Backend {
@@ -169,6 +171,74 @@ async fn kde_dpms_is_off() -> Option<bool> {
         Some(false)
     } else {
         None
+    }
+}
+
+fn find_pogo_touchpad_events() -> Vec<(String, String)> {
+    let mut found = Vec::new();
+    if let Ok(entries) = fs::read_dir("/sys/class/input") {
+        let mut names: Vec<String> = entries
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with("event"))
+            .collect();
+        names.sort();
+        for ev in names {
+            let name_path = format!("/sys/class/input/{ev}/device/name");
+            if let Ok(name) = fs::read_to_string(&name_path) {
+                let trimmed = name.trim();
+                if trimmed.contains("OnePlus Pad 2 Pro Keyboard Touchpad") {
+                    found.push((ev, trimmed.to_string()));
+                }
+            }
+        }
+    }
+    found
+}
+
+async fn kde_reset_pogo_touchpad(session: Connection) {
+    sleep(TOUCHPAD_RESET_DELAY).await;
+    let devices = find_pogo_touchpad_events();
+    if devices.is_empty() {
+        return;
+    }
+    for (ev, name) in devices {
+        let path = format!("/org/kde/KWin/InputDevice/{ev}");
+        let off = session
+            .call_method(
+                Some("org.kde.KWin"),
+                path.as_str(),
+                Some("org.freedesktop.DBus.Properties"),
+                "Set",
+                &(
+                    "org.kde.KWin.InputDevice",
+                    "enabled",
+                    zbus::zvariant::Value::Bool(false),
+                ),
+            )
+            .await;
+        if let Err(err) = off {
+            eprintln!("[touchpad/kde] post-resume disable {ev} ({name}) failed: {err}");
+            continue;
+        }
+        sleep(TOUCHPAD_RESET_OFF_MS).await;
+        let on = session
+            .call_method(
+                Some("org.kde.KWin"),
+                path.as_str(),
+                Some("org.freedesktop.DBus.Properties"),
+                "Set",
+                &(
+                    "org.kde.KWin.InputDevice",
+                    "enabled",
+                    zbus::zvariant::Value::Bool(true),
+                ),
+            )
+            .await;
+        match on {
+            Ok(_) => eprintln!("[touchpad/kde] post-resume reset {ev} ({name}) ok"),
+            Err(err) => eprintln!("[touchpad/kde] post-resume re-enable {ev} ({name}) failed: {err}"),
+        }
     }
 }
 
@@ -577,6 +647,11 @@ impl<'a> GuardState<'a> {
             }
         } else {
             self.disarm_lock_idle_watch().await;
+            if self.screen_off {
+                eprintln!("[{source}] unlocked while screen_off=true -> syncing screen_off=false");
+                self.screen_off = false;
+            }
+            self.sync_battery_s2idle_timer();
         }
     }
 
@@ -626,6 +701,8 @@ impl<'a> GuardState<'a> {
             self.closed_lid_recheck_deadline = None;
             if self.screen_off {
                 self.wake_screen("lid-open", false).await;
+            } else if self.locked {
+                self.arm_lock_idle_watch(true).await;
             }
         }
     }
@@ -662,6 +739,10 @@ impl<'a> GuardState<'a> {
         }
         self.screen_off = self.query_screen_off().await;
         self.locked = self.query_locked().await;
+
+        if self.backend == Backend::Kde {
+            tokio::spawn(kde_reset_pogo_touchpad(self.session.clone()));
+        }
 
         if self.lid_closed {
             if !self.pwrkey_recently_woke() {
@@ -745,7 +826,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let on_battery = upower.on_battery().await.unwrap_or(false);
 
     eprintln!(
-        "[init] tablet-power-guard v0.3.0 started (backend={backend:?}, screen_off={screen_off}, locked={locked}, lid_closed={lid_closed}, on_battery={on_battery})"
+        "[init] tablet-power-guard v0.3.1 started (backend={backend:?}, screen_off={screen_off}, locked={locked}, lid_closed={lid_closed}, on_battery={on_battery})"
     );
 
     let mut state = GuardState {
